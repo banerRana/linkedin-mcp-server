@@ -1,305 +1,156 @@
-# linkedin_mcp_server/setup.py
 """
-Interactive setup flows for LinkedIn MCP Server authentication configuration.
+Interactive setup flows for LinkedIn MCP Server authentication.
 
-Handles credential collection, cookie extraction, validation, and secure storage
-with multiple authentication methods including cookie input and credential-based login.
-Provides temporary driver management and comprehensive retry logic.
+Handles session creation through interactive browser login using Patchright
+with persistent context. Profile state auto-persists to user_data_dir.
 """
 
-import logging
-from contextlib import contextmanager
-from typing import Dict, Iterator
+import asyncio
+from pathlib import Path
+from typing import Any
 
-import inquirer
-from selenium import webdriver
-
-from linkedin_mcp_server.authentication import store_authentication
 from linkedin_mcp_server.config import get_config
-from linkedin_mcp_server.config.messages import ErrorMessages, InfoMessages
-from linkedin_mcp_server.config.providers import (
-    get_credentials_from_keyring,
-    save_credentials_to_keyring,
+from linkedin_mcp_server.core import (
+    BrowserManager,
+    resolve_remember_me_prompt,
+    wait_for_manual_login,
+    warm_up_browser,
 )
-from linkedin_mcp_server.config.schema import AppConfig
-from linkedin_mcp_server.exceptions import CredentialsNotFoundError
+from linkedin_mcp_server.session_state import portable_cookie_path, write_source_state
 
-logger = logging.getLogger(__name__)
+from linkedin_mcp_server.drivers.browser import get_profile_dir
 
 
-def get_credentials_for_setup() -> Dict[str, str]:
+async def interactive_login(
+    user_data_dir: Path | None = None, warm_up: bool = True
+) -> bool:
     """
-    Get LinkedIn credentials for setup purposes.
+    Open browser for manual LinkedIn login with persistent profile.
+
+    Opens a non-headless browser, navigates to LinkedIn login page,
+    and waits for user to complete authentication (including 2FA, captcha, etc.).
+    Profile state auto-persists to user_data_dir.
+
+    Args:
+        user_data_dir: Path to browser profile. Defaults to config's user_data_dir.
+        warm_up: Visit normal sites first to appear more human-like (default: True)
 
     Returns:
-        Dict[str, str]: Dictionary with email and password
+        True if login was successful
 
     Raises:
-        CredentialsNotFoundError: If credentials cannot be obtained
+        Exception: If login fails or times out
     """
+    if user_data_dir is None:
+        user_data_dir = get_profile_dir()
+
+    print("Opening browser for LinkedIn login...")
+    print("   Please log in manually. You have 5 minutes to complete authentication.")
+    print("   (This handles 2FA, captcha, and any security challenges)")
+
+    launch_options: dict[str, Any] = {}
     config = get_config()
+    if config.browser.chrome_path:
+        launch_options["executable_path"] = config.browser.chrome_path
 
-    # First, try configuration (includes environment variables)
-    if config.linkedin.email and config.linkedin.password:
-        logger.info("Using LinkedIn credentials from configuration")
-        return {"email": config.linkedin.email, "password": config.linkedin.password}
+    viewport = {
+        "width": config.browser.viewport_width,
+        "height": config.browser.viewport_height,
+    }
 
-    # Second, try keyring
-    credentials = get_credentials_from_keyring()
-    if credentials["email"] and credentials["password"]:
-        logger.info("Using LinkedIn credentials from keyring")
-        return {"email": credentials["email"], "password": credentials["password"]}
+    async with BrowserManager(
+        user_data_dir=user_data_dir,
+        headless=False,
+        slow_mo=config.browser.slow_mo,
+        user_agent=config.browser.user_agent,
+        viewport=viewport,
+        **launch_options,
+    ) as browser:
+        # Warm up browser to appear more human-like and avoid security checkpoints
+        if warm_up:
+            print("   Warming up browser (visiting normal sites first)...")
+            await warm_up_browser(browser.page)
 
-    # If in non-interactive mode and no credentials found, raise error
-    if not config.is_interactive:
-        raise CredentialsNotFoundError(ErrorMessages.no_credentials_found())
+        # Navigate to LinkedIn login
+        await browser.page.goto("https://www.linkedin.com/login")
+        # Let LinkedIn finish rendering the saved-account chooser, then retry the
+        # same exact click target a few times before falling back to the normal
+        # manual-login wait loop.
+        for _ in range(3):
+            await asyncio.sleep(2)
+            if await resolve_remember_me_prompt(browser.page):
+                break
 
-    # Otherwise, prompt for credentials
-    return prompt_for_credentials()
+        # Wait for manual login completion
+        # 5 minute timeout (300000ms) allows time for 2FA, captcha, security challenges
+        await wait_for_manual_login(browser.page, timeout=300000)
 
+        # Wait for persistent context to flush cookies to disk
+        await asyncio.sleep(2)
 
-def prompt_for_credentials() -> Dict[str, str]:
-    """
-    Prompt user for LinkedIn credentials.
+        # Verify session cookie was persisted
+        cookies = await browser.context.cookies()
+        li_at = [c for c in cookies if c["name"] == "li_at"]
+        if not li_at:
+            print("   Warning: Session cookie not found. Login may not have persisted.")
+            print("   Waiting longer for cookie propagation...")
+            await asyncio.sleep(5)
 
-    Returns:
-        Dict[str, str]: Dictionary with email and password
-
-    Raises:
-        KeyboardInterrupt: If user cancels input
-    """
-    print("🔑 LinkedIn credentials required for setup")
-    questions = [
-        inquirer.Text("email", message="LinkedIn Email"),
-        inquirer.Password("password", message="LinkedIn Password"),
-    ]
-    credentials: Dict[str, str] = inquirer.prompt(questions)
-
-    if not credentials:
-        raise KeyboardInterrupt("Credential input was cancelled")
-
-    # Store credentials securely in keyring
-    if save_credentials_to_keyring(credentials["email"], credentials["password"]):
-        logger.info(InfoMessages.credentials_stored_securely())
-    else:
-        logger.warning(InfoMessages.keyring_storage_failed())
-
-    return credentials
-
-
-@contextmanager
-def temporary_chrome_driver() -> Iterator[webdriver.Chrome]:
-    """
-    Context manager for creating temporary Chrome driver with automatic cleanup.
-
-    Yields:
-        webdriver.Chrome: Configured Chrome WebDriver instance
-
-    Raises:
-        Exception: If driver creation fails
-    """
-    from linkedin_mcp_server.drivers.chrome import create_temporary_chrome_driver
-
-    driver = None
-    try:
-        # Create temporary driver using shared function
-        driver = create_temporary_chrome_driver()
-        yield driver
-    finally:
-        if driver:
-            driver.quit()
-
-
-def capture_cookie_from_credentials(email: str, password: str) -> str:
-    """
-    Login with credentials and capture session cookie using temporary driver.
-
-    Args:
-        email: LinkedIn email
-        password: LinkedIn password
-
-    Returns:
-        str: Captured session cookie
-
-    Raises:
-        Exception: If login or cookie capture fails
-    """
-    with temporary_chrome_driver() as driver:
-        # Login using linkedin-scraper
-        from linkedin_scraper import actions
-
-        config: AppConfig = get_config()
-        interactive: bool = config.is_interactive
-        logger.info(f"Logging in to LinkedIn... Interactive: {interactive}")
-        actions.login(
-            driver,
-            email,
-            password,
-            timeout=60,  # longer timeout for login (captcha, mobile verification, etc.)
-            interactive=interactive,  # type: ignore  # Respect configuration setting
-        )
-
-        # Capture cookie
-        cookie_obj: Dict[str, str] = driver.get_cookie("li_at")
-        if cookie_obj and cookie_obj.get("value"):
-            cookie: str = cookie_obj["value"]
-            logger.info("Successfully captured session cookie")
-            return cookie
+        # Export source-session cookies for the one-time foreign-runtime bridge.
+        # Docker now checkpoint-commits its own derived runtime profile after the
+        # first successful /feed/ recovery instead of relying on browser teardown.
+        if await browser.export_cookies(portable_cookie_path(user_data_dir)):
+            print("   Cookies exported for Docker portability")
+            source_state = write_source_state(user_data_dir)
+            print(f"   Source session generation: {source_state.login_generation}")
         else:
-            raise Exception("Failed to capture session cookie from browser")
+            print(
+                "   Warning: cookie export failed; Docker bridge may not work. "
+                "Run --login again to retry."
+            )
+            return False
+        print(f"Profile saved to {user_data_dir}")
+        return True
 
 
-def test_cookie_validity(cookie: str) -> bool:
+def run_profile_creation(user_data_dir: str | None = None) -> bool:
     """
-    Test if a cookie is valid by attempting to use it with a temporary driver.
+    Create profile via interactive login with persistent context.
 
     Args:
-        cookie: LinkedIn session cookie to test
+        user_data_dir: Path to profile directory. Defaults to config's user_data_dir.
 
     Returns:
-        bool: True if cookie is valid, False otherwise
+        True if profile was created successfully
     """
-    try:
-        with temporary_chrome_driver() as driver:
-            from linkedin_mcp_server.drivers.chrome import login_with_cookie
+    if user_data_dir:
+        profile_dir = Path(user_data_dir).expanduser()
+    else:
+        profile_dir = get_profile_dir()
 
-            return login_with_cookie(driver, cookie)
+    print("LinkedIn MCP Server - Profile Creation")
+    print(f"   Profile will be saved to: {profile_dir}")
+
+    try:
+        success = asyncio.run(interactive_login(profile_dir))
+        return success
     except Exception as e:
-        logger.warning(f"Cookie validation failed: {e}")
+        print(f"Profile creation failed: {e}")
         return False
 
 
-def prompt_for_cookie() -> str:
+def run_interactive_setup() -> bool:
     """
-    Prompt user to input LinkedIn cookie directly.
+    Run interactive setup - browser login only.
 
     Returns:
-        str: LinkedIn session cookie
-
-    Raises:
-        KeyboardInterrupt: If user cancels input
-        ValueError: If cookie format is invalid
+        True if setup completed successfully
     """
-    print("🍪 Please provide your LinkedIn session cookie")
-    cookie = inquirer.text("LinkedIn Cookie")
+    print("LinkedIn MCP Server Setup")
+    print("   Opening browser for manual login...")
 
-    if not cookie:
-        raise KeyboardInterrupt("Cookie input was cancelled")
-
-    # Normalize cookie format
-    if cookie.startswith("li_at="):
-        cookie: str = cookie.split("li_at=")[1]
-
-    return cookie
-
-
-def run_interactive_setup() -> str:
-    """
-    Run interactive setup to configure authentication.
-
-    Returns:
-        str: Configured LinkedIn session cookie
-
-    Raises:
-        Exception: If setup fails
-    """
-    print("🔗 LinkedIn MCP Server Setup")
-    print("Choose how you'd like to authenticate:")
-
-    # Ask user for setup method
-    setup_method = inquirer.list_input(
-        "Setup method",
-        choices=[
-            ("I have a LinkedIn cookie", "cookie"),
-            ("Login with email/password to get cookie", "credentials"),
-        ],
-        default="cookie",
-    )
-
-    if setup_method == "cookie":
-        # User provides cookie directly
-        cookie = prompt_for_cookie()
-
-        # Test the cookie with a temporary driver
-        print("🔍 Testing provided cookie...")
-        if test_cookie_validity(cookie):
-            # Store the valid cookie
-            store_authentication(cookie)
-            logger.info("✅ Authentication configured successfully")
-            return cookie
-        else:
-            print("❌ The provided cookie is invalid or expired")
-            retry = inquirer.confirm(
-                "Would you like to try with email/password instead?", default=True
-            )
-            if not retry:
-                raise Exception("Setup cancelled - invalid cookie provided")
-
-            # Fall through to credentials flow
-            setup_method = "credentials"
-
-    if setup_method == "credentials":
-        # Get credentials and attempt login with retry
-        max_retries = 3
-        for attempt in range(max_retries):
-            try:
-                credentials = get_credentials_for_setup()
-
-                print("🔑 Logging in to capture session cookie...")
-                cookie = capture_cookie_from_credentials(
-                    credentials["email"], credentials["password"]
-                )
-
-                # Store the captured cookie
-                store_authentication(cookie)
-                logger.info("✅ Authentication configured successfully")
-                return cookie
-
-            except Exception as e:
-                logger.error(f"Login failed: {e}")
-                print(f"❌ Login failed: {e}")
-
-                if attempt < max_retries - 1:
-                    retry = inquirer.confirm(
-                        "Would you like to try with different credentials?",
-                        default=True,
-                    )
-                    if not retry:
-                        break
-                    # Clear stored credentials to prompt for new ones
-                    from linkedin_mcp_server.config.providers import (
-                        clear_credentials_from_keyring,
-                    )
-
-                    clear_credentials_from_keyring()
-                else:
-                    raise Exception(f"Setup failed after {max_retries} attempts")
-
-        raise Exception("Setup cancelled by user")
-
-    # This should never be reached, but ensures type checker knows all paths are covered
-    raise Exception("Unexpected setup flow completion")
-
-
-def run_cookie_extraction_setup() -> str:
-    """
-    Run setup specifically for cookie extraction (--get-cookie mode).
-
-    Returns:
-        str: Captured LinkedIn session cookie for display
-
-    Raises:
-        Exception: If setup fails
-    """
-    logger.info("🔗 LinkedIn MCP Server - Cookie Extraction mode started")
-    print("🔗 LinkedIn MCP Server - Cookie Extraction")
-
-    # Get credentials
-    credentials: Dict[str, str] = get_credentials_for_setup()
-
-    # Capture cookie
-    cookie: str = capture_cookie_from_credentials(
-        credentials["email"], credentials["password"]
-    )
-
-    return cookie
+    try:
+        return asyncio.run(interactive_login())
+    except Exception as e:
+        print(f"Login failed: {e}")
+        return False

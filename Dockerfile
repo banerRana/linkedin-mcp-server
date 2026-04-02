@@ -1,28 +1,36 @@
-FROM python:3.12-alpine
+# Use slim Python base instead of full Playwright image (saves ~300-400 MB)
+# Only Chromium is installed, not Firefox/WebKit
+FROM python:3.14-slim-bookworm@sha256:55e465cb7e50cd1d7217fcb5386aa87d0356ca2cd790872142ef68d9ef6812b4
 
-# Install system dependencies including Chromium and ChromeDriver
-RUN apk add --no-cache \
-    git \
-    curl \
-    chromium \
-    chromium-chromedriver
+# Install uv package manager
+COPY --from=ghcr.io/astral-sh/uv:latest@sha256:c4f5de312ee66d46810635ffc5df34a1973ba753e7241ce3a08ef979ddd7bea5 /uv /uvx /bin/
 
-# Install uv from official image
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
+# Create non-root user first (matching original pwuser from Playwright image)
+RUN useradd -m -s /bin/bash pwuser
 
-# Set working directory
+# Set working directory and ownership
 WORKDIR /app
+RUN chown pwuser:pwuser /app
 
-# Copy project files
-COPY . /app
+# Copy project files with correct ownership
+COPY --chown=pwuser:pwuser . /app
 
-# Sync dependencies and install project
-RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen
+# Install git (needed for git-based dependencies in pyproject.toml)
+RUN apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*
 
-# Create a non-root user
-RUN adduser -D -u 1000 mcpuser && chown -R mcpuser:mcpuser /app
-USER mcpuser
+# Set browser install location (Patchright reads PLAYWRIGHT_BROWSERS_PATH internally)
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/patchright
+# Install dependencies, system libs for Chromium, and patched Chromium binary
+RUN uv sync --frozen && \
+    uv run patchright install-deps chromium && \
+    uv run patchright install chromium && \
+    chmod -R 755 /opt/patchright
+
+# Fix ownership of app directory (venv created by uv)
+RUN chown -R pwuser:pwuser /app
+
+# Switch to non-root user
+USER pwuser
 
 # Set entrypoint and default arguments
 ENTRYPOINT ["uv", "run", "-m", "linkedin_mcp_server"]

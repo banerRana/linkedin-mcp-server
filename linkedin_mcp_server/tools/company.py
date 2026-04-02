@@ -1,102 +1,152 @@
-# src/linkedin_mcp_server/tools/company.py
 """
-LinkedIn company profile scraping tools with employee data extraction.
+LinkedIn company profile scraping tools.
 
-Provides MCP tools for extracting company information, employee lists, and company
-insights from LinkedIn with configurable depth and comprehensive error handling.
+Uses innerText extraction for resilient company data capture
+with configurable section selection.
 """
 
 import logging
-from typing import Any, Dict, List
+from typing import Any
 
-from fastmcp import FastMCP
-from linkedin_scraper import Company
+from fastmcp import Context, FastMCP
 
-from linkedin_mcp_server.error_handler import handle_tool_error, safe_get_driver
+from linkedin_mcp_server.callbacks import MCPContextProgressCallback
+from linkedin_mcp_server.constants import TOOL_TIMEOUT_SECONDS
+from linkedin_mcp_server.core.exceptions import AuthenticationError
+from linkedin_mcp_server.dependencies import get_ready_extractor, handle_auth_error
+from linkedin_mcp_server.error_handler import raise_tool_error
+from linkedin_mcp_server.scraping import parse_company_sections
+from linkedin_mcp_server.scraping.extractor import _RATE_LIMITED_MSG
+from linkedin_mcp_server.scraping.link_metadata import Reference
 
 logger = logging.getLogger(__name__)
 
 
 def register_company_tools(mcp: FastMCP) -> None:
-    """
-    Register all company-related tools with the MCP server.
+    """Register all company-related tools with the MCP server."""
 
-    Args:
-        mcp (FastMCP): The MCP server instance
-    """
-
-    @mcp.tool()
+    @mcp.tool(
+        timeout=TOOL_TIMEOUT_SECONDS,
+        title="Get Company Profile",
+        annotations={"readOnlyHint": True, "openWorldHint": True},
+        tags={"company", "scraping"},
+        exclude_args=["extractor"],
+    )
     async def get_company_profile(
-        company_name: str, get_employees: bool = False
-    ) -> Dict[str, Any]:
+        company_name: str,
+        ctx: Context,
+        sections: str | None = None,
+        extractor: Any | None = None,
+    ) -> dict[str, Any]:
         """
         Get a specific company's LinkedIn profile.
 
         Args:
-            company_name (str): LinkedIn company name (e.g., "docker", "anthropic", "microsoft")
-            get_employees (bool): Whether to scrape the company's employees (slower)
+            company_name: LinkedIn company name (e.g., "docker", "anthropic", "microsoft")
+            ctx: FastMCP context for progress reporting
+            sections: Comma-separated list of extra sections to scrape.
+                The about page is always included.
+                Available sections: posts, jobs
+                Examples: "posts", "posts,jobs"
+                Default (None) scrapes only the about page.
 
         Returns:
-            Dict[str, Any]: Structured data from the company's profile
+            Dict with url, sections (name -> raw text), and optional references.
+            Includes unknown_sections list when unrecognised names are passed.
+            The LLM should parse the raw text in each section.
         """
         try:
-            # Construct clean LinkedIn URL from company name
-            linkedin_url = f"https://www.linkedin.com/company/{company_name}/"
+            extractor = extractor or await get_ready_extractor(
+                ctx, tool_name="get_company_profile"
+            )
+            requested, unknown = parse_company_sections(sections)
 
-            driver = safe_get_driver()
-
-            logger.info(f"Scraping company: {linkedin_url}")
-            if get_employees:
-                logger.info("Fetching employees may take a while...")
-
-            company = Company(
-                linkedin_url,
-                driver=driver,
-                get_employees=get_employees,
-                close_on_complete=False,
+            logger.info(
+                "Scraping company: %s (sections=%s)",
+                company_name,
+                sections,
             )
 
-            # Convert showcase pages to structured dictionaries
-            showcase_pages: List[Dict[str, Any]] = [
-                {
-                    "name": page.name,
-                    "linkedin_url": page.linkedin_url,
-                    "followers": page.followers,
-                }
-                for page in company.showcase_pages
-            ]
+            cb = MCPContextProgressCallback(ctx)
+            result = await extractor.scrape_company(
+                company_name, requested, callbacks=cb
+            )
 
-            # Convert affiliated companies to structured dictionaries
-            affiliated_companies: List[Dict[str, Any]] = [
-                {
-                    "name": affiliated.name,
-                    "linkedin_url": affiliated.linkedin_url,
-                    "followers": affiliated.followers,
-                }
-                for affiliated in company.affiliated_companies
-            ]
-
-            # Build the result dictionary
-            result: Dict[str, Any] = {
-                "name": company.name,
-                "about_us": company.about_us,
-                "website": company.website,
-                "phone": company.phone,
-                "headquarters": company.headquarters,
-                "founded": company.founded,
-                "industry": company.industry,
-                "company_type": company.company_type,
-                "company_size": company.company_size,
-                "specialties": company.specialties,
-                "showcase_pages": showcase_pages,
-                "affiliated_companies": affiliated_companies,
-                "headcount": company.headcount,
-            }
-
-            # Add employees if requested and available
-            if get_employees and company.employees:
-                result["employees"] = company.employees
+            if unknown:
+                result["unknown_sections"] = unknown
 
             return result
+
+        except AuthenticationError as e:
+            try:
+                await handle_auth_error(e, ctx)
+            except Exception as relogin_exc:
+                raise_tool_error(relogin_exc, "get_company_profile")
         except Exception as e:
-            return handle_tool_error(e, "get_company_profile")
+            raise_tool_error(e, "get_company_profile")  # NoReturn
+
+    @mcp.tool(
+        timeout=TOOL_TIMEOUT_SECONDS,
+        title="Get Company Posts",
+        annotations={"readOnlyHint": True, "openWorldHint": True},
+        tags={"company", "scraping"},
+        exclude_args=["extractor"],
+    )
+    async def get_company_posts(
+        company_name: str,
+        ctx: Context,
+        extractor: Any | None = None,
+    ) -> dict[str, Any]:
+        """
+        Get recent posts from a company's LinkedIn feed.
+
+        Args:
+            company_name: LinkedIn company name (e.g., "docker", "anthropic", "microsoft")
+            ctx: FastMCP context for progress reporting
+
+        Returns:
+            Dict with url, sections (name -> raw text), and optional references.
+            The LLM should parse the raw text to extract individual posts.
+        """
+        try:
+            extractor = extractor or await get_ready_extractor(
+                ctx, tool_name="get_company_posts"
+            )
+            logger.info("Scraping company posts: %s", company_name)
+
+            await ctx.report_progress(
+                progress=0, total=100, message="Starting company posts scrape"
+            )
+
+            url = f"https://www.linkedin.com/company/{company_name}/posts/"
+            extracted = await extractor.extract_page(url, section_name="posts")
+
+            sections: dict[str, str] = {}
+            references: dict[str, list[Reference]] = {}
+            section_errors: dict[str, dict[str, Any]] = {}
+            if extracted.text and extracted.text != _RATE_LIMITED_MSG:
+                sections["posts"] = extracted.text
+                if extracted.references:
+                    references["posts"] = extracted.references
+            elif extracted.error:
+                section_errors["posts"] = extracted.error
+
+            await ctx.report_progress(progress=100, total=100, message="Complete")
+
+            result = {
+                "url": url,
+                "sections": sections,
+            }
+            if references:
+                result["references"] = references
+            if section_errors:
+                result["section_errors"] = section_errors
+            return result
+
+        except AuthenticationError as e:
+            try:
+                await handle_auth_error(e, ctx)
+            except Exception as relogin_exc:
+                raise_tool_error(relogin_exc, "get_company_posts")
+        except Exception as e:
+            raise_tool_error(e, "get_company_posts")  # NoReturn

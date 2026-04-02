@@ -1,107 +1,254 @@
-# src/linkedin_mcp_server/tools/person.py
 """
-LinkedIn person profile scraping tools with structured data extraction.
+LinkedIn person profile scraping tools.
 
-Provides MCP tools for extracting comprehensive LinkedIn profile information including
-experience, education, skills, and contact details with proper error handling.
+Uses innerText extraction for resilient profile data capture
+with configurable section selection.
 """
 
 import logging
-from typing import Any, Dict, List
+from typing import Any
 
-from fastmcp import FastMCP
-from linkedin_scraper import Person
+from fastmcp import Context, FastMCP
 
-from linkedin_mcp_server.error_handler import handle_tool_error, safe_get_driver
+from linkedin_mcp_server.callbacks import MCPContextProgressCallback
+from linkedin_mcp_server.constants import TOOL_TIMEOUT_SECONDS
+from linkedin_mcp_server.core.exceptions import AuthenticationError
+from linkedin_mcp_server.dependencies import get_ready_extractor, handle_auth_error
+from linkedin_mcp_server.error_handler import raise_tool_error
+from linkedin_mcp_server.scraping import parse_person_sections
 
 logger = logging.getLogger(__name__)
 
 
 def register_person_tools(mcp: FastMCP) -> None:
-    """
-    Register all person-related tools with the MCP server.
+    """Register all person-related tools with the MCP server."""
 
-    Args:
-        mcp (FastMCP): The MCP server instance
-    """
-
-    @mcp.tool()
-    async def get_person_profile(linkedin_username: str) -> Dict[str, Any]:
+    @mcp.tool(
+        timeout=TOOL_TIMEOUT_SECONDS,
+        title="Get Person Profile",
+        annotations={"readOnlyHint": True, "openWorldHint": True},
+        tags={"person", "scraping"},
+        exclude_args=["extractor"],
+    )
+    async def get_person_profile(
+        linkedin_username: str,
+        ctx: Context,
+        sections: str | None = None,
+        extractor: Any | None = None,
+    ) -> dict[str, Any]:
         """
         Get a specific person's LinkedIn profile.
 
         Args:
-            linkedin_username (str): LinkedIn username (e.g., "stickerdaniel", "anistji")
+            linkedin_username: LinkedIn username (e.g., "stickerdaniel", "williamhgates")
+            ctx: FastMCP context for progress reporting
+            sections: Comma-separated list of extra sections to scrape.
+                The main profile page is always included.
+                Available sections: experience, education, interests, honors, languages, contact_info, posts
+                Examples: "experience,education", "contact_info", "honors,languages", "posts"
+                Default (None) scrapes only the main profile page.
 
         Returns:
-            Dict[str, Any]: Structured data from the person's profile
+            Dict with url, sections (name -> raw text), and optional references.
+            Sections may be absent if extraction yielded no content for that page.
+            Includes unknown_sections list when unrecognised names are passed.
+            The LLM should parse the raw text in each section.
         """
         try:
-            # Construct clean LinkedIn URL from username
-            linkedin_url = f"https://www.linkedin.com/in/{linkedin_username}/"
+            extractor = extractor or await get_ready_extractor(
+                ctx, tool_name="get_person_profile"
+            )
+            requested, unknown = parse_person_sections(sections)
 
-            driver = safe_get_driver()
+            logger.info(
+                "Scraping profile: %s (sections=%s)",
+                linkedin_username,
+                sections,
+            )
 
-            logger.info(f"Scraping profile: {linkedin_url}")
-            person = Person(linkedin_url, driver=driver, close_on_complete=False)
+            cb = MCPContextProgressCallback(ctx)
+            result = await extractor.scrape_person(
+                linkedin_username, requested, callbacks=cb
+            )
 
-            # Convert experiences to structured dictionaries
-            experiences: List[Dict[str, Any]] = [
-                {
-                    "position_title": exp.position_title,
-                    "company": exp.institution_name,
-                    "from_date": exp.from_date,
-                    "to_date": exp.to_date,
-                    "duration": exp.duration,
-                    "location": exp.location,
-                    "description": exp.description,
-                }
-                for exp in person.experiences
-            ]
+            if unknown:
+                result["unknown_sections"] = unknown
 
-            # Convert educations to structured dictionaries
-            educations: List[Dict[str, Any]] = [
-                {
-                    "institution": edu.institution_name,
-                    "degree": edu.degree,
-                    "from_date": edu.from_date,
-                    "to_date": edu.to_date,
-                    "description": edu.description,
-                }
-                for edu in person.educations
-            ]
+            return result
 
-            # Convert interests to list of titles
-            interests: List[str] = [interest.title for interest in person.interests]
-
-            # Convert accomplishments to structured dictionaries
-            accomplishments: List[Dict[str, str]] = [
-                {"category": acc.category, "title": acc.title}
-                for acc in person.accomplishments
-            ]
-
-            # Convert contacts to structured dictionaries
-            contacts: List[Dict[str, str]] = [
-                {
-                    "name": contact.name,
-                    "occupation": contact.occupation,
-                    "url": contact.url,
-                }
-                for contact in person.contacts
-            ]
-
-            # Return the complete profile data
-            return {
-                "name": person.name,
-                "about": person.about,
-                "experiences": experiences,
-                "educations": educations,
-                "interests": interests,
-                "accomplishments": accomplishments,
-                "contacts": contacts,
-                "company": person.company,
-                "job_title": person.job_title,
-                "open_to_work": getattr(person, "open_to_work", False),
-            }
+        except AuthenticationError as e:
+            try:
+                await handle_auth_error(e, ctx)
+            except Exception as relogin_exc:
+                raise_tool_error(relogin_exc, "get_person_profile")
         except Exception as e:
-            return handle_tool_error(e, "get_person_profile")
+            raise_tool_error(e, "get_person_profile")  # NoReturn
+
+    @mcp.tool(
+        timeout=TOOL_TIMEOUT_SECONDS,
+        title="Search People",
+        annotations={"readOnlyHint": True, "openWorldHint": True},
+        tags={"person", "search"},
+        exclude_args=["extractor"],
+    )
+    async def search_people(
+        keywords: str,
+        ctx: Context,
+        location: str | None = None,
+        extractor: Any | None = None,
+    ) -> dict[str, Any]:
+        """
+        Search for people on LinkedIn.
+
+        Args:
+            keywords: Search keywords (e.g., "software engineer", "recruiter at Google")
+            ctx: FastMCP context for progress reporting
+            location: Optional location filter (e.g., "New York", "Remote")
+
+        Returns:
+            Dict with url, sections (name -> raw text), and optional references.
+            The LLM should parse the raw text to extract individual people and their profiles.
+        """
+        try:
+            extractor = extractor or await get_ready_extractor(
+                ctx, tool_name="search_people"
+            )
+            logger.info(
+                "Searching people: keywords='%s', location='%s'",
+                keywords,
+                location,
+            )
+
+            await ctx.report_progress(
+                progress=0, total=100, message="Starting people search"
+            )
+
+            result = await extractor.search_people(keywords, location)
+
+            await ctx.report_progress(progress=100, total=100, message="Complete")
+
+            return result
+
+        except AuthenticationError as e:
+            try:
+                await handle_auth_error(e, ctx)
+            except Exception as relogin_exc:
+                raise_tool_error(relogin_exc, "search_people")
+        except Exception as e:
+            raise_tool_error(e, "search_people")  # NoReturn
+
+    @mcp.tool(
+        timeout=TOOL_TIMEOUT_SECONDS,
+        title="Connect With Person",
+        annotations={"destructiveHint": True, "openWorldHint": True},
+        tags={"person", "actions"},
+        exclude_args=["extractor"],
+    )
+    async def connect_with_person(
+        linkedin_username: str,
+        ctx: Context,
+        note: str | None = None,
+        extractor: Any | None = None,
+    ) -> dict[str, Any]:
+        """
+        Send a LinkedIn connection request or accept an incoming one.
+
+        The tool is annotated with destructiveHint so MCP clients will
+        prompt for user confirmation before execution.
+
+        Args:
+            linkedin_username: LinkedIn username (e.g., "stickerdaniel", "williamhgates")
+            ctx: FastMCP context for progress reporting
+            note: Optional note to include with the invitation
+
+        Returns:
+            Dict with url, status, message, and note_sent.
+            Statuses: pending, already_connected, follow_only,
+            connect_unavailable, unavailable, send_failed,
+            note_not_supported, connected, or accepted.
+        """
+        try:
+            extractor = extractor or await get_ready_extractor(
+                ctx, tool_name="connect_with_person"
+            )
+            logger.info(
+                "Connecting with person: %s (note=%s)",
+                linkedin_username,
+                note is not None,
+            )
+
+            await ctx.report_progress(
+                progress=0,
+                total=100,
+                message="Starting LinkedIn connection flow",
+            )
+
+            result = await extractor.connect_with_person(
+                linkedin_username,
+                note=note,
+            )
+
+            await ctx.report_progress(progress=100, total=100, message="Complete")
+
+            return result
+
+        except AuthenticationError as e:
+            try:
+                await handle_auth_error(e, ctx)
+            except Exception as relogin_exc:
+                raise_tool_error(relogin_exc, "connect_with_person")
+        except Exception as e:
+            raise_tool_error(e, "connect_with_person")  # NoReturn
+
+    @mcp.tool(
+        timeout=TOOL_TIMEOUT_SECONDS,
+        title="Get Sidebar Profiles",
+        annotations={"readOnlyHint": True, "openWorldHint": True},
+        tags={"person", "scraping"},
+        exclude_args=["extractor"],
+    )
+    async def get_sidebar_profiles(
+        linkedin_username: str,
+        ctx: Context,
+        extractor: Any | None = None,
+    ) -> dict[str, Any]:
+        """
+        Get profile links from sidebar recommendation sections on a LinkedIn profile page.
+
+        Extracts profiles from "More profiles for you", "Explore premium profiles",
+        and "People you may know" sidebar sections. Follows "Show all" links to
+        return the full list from each section. Sections that redirect to
+        linkedin.com/premium are skipped.
+
+        Args:
+            linkedin_username: LinkedIn username of the profile page to scrape
+                (e.g., "stickerdaniel", "williamhgates")
+            ctx: FastMCP context for progress reporting
+
+        Returns:
+            Dict with url and sidebar_profiles mapping section key to a list of
+            /in/username/ paths. Only sections present on the page are included.
+        """
+        try:
+            extractor = extractor or await get_ready_extractor(
+                ctx, tool_name="get_sidebar_profiles"
+            )
+            logger.info("Getting sidebar profiles for: %s", linkedin_username)
+
+            await ctx.report_progress(
+                progress=0, total=100, message="Extracting sidebar profiles"
+            )
+
+            result = await extractor.get_sidebar_profiles(linkedin_username)
+
+            await ctx.report_progress(progress=100, total=100, message="Complete")
+
+            return result
+
+        except AuthenticationError as e:
+            try:
+                await handle_auth_error(e, ctx)
+            except Exception as relogin_exc:
+                raise_tool_error(relogin_exc, "get_sidebar_profiles")
+        except Exception as e:
+            raise_tool_error(e, "get_sidebar_profiles")  # NoReturn

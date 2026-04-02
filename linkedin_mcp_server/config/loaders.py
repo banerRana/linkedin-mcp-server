@@ -1,72 +1,57 @@
-# src/linkedin_mcp_server/config/loaders.py
 """
 Configuration loading and argument parsing for LinkedIn MCP Server.
 
-This module implements the layered configuration system that loads settings from
-multiple sources in priority order: CLI arguments → environment variables → keyring
-→ defaults. It provides the main configuration loading logic and argument parsing
-for the MCP server.
-
-Key Functions:
-- Command-line argument parsing with comprehensive options
-- Environment variable parsing with type conversion
-- Integration with keyring providers for secure credential loading
-- Chrome driver path auto-detection and validation
-- Layered configuration with proper priority handling
+Loads settings from CLI arguments and environment variables.
 """
 
 import argparse
 import logging
 import os
 import sys
-from typing import Any, Dict, Optional
+from typing import Literal, cast
 
-from .providers import (
-    get_chromedriver_paths,
-    get_cookie_from_keyring,
-    get_credentials_from_keyring,
-)
-from .schema import AppConfig
+from dotenv import load_dotenv
+
+from .schema import AppConfig, ConfigurationError
+
+# Load .env file if present
+load_dotenv()
 
 logger = logging.getLogger(__name__)
 
 # Boolean value mappings for environment variable parsing
-TRUTHY_VALUES = ("1", "true", "True", "yes", "Yes")
-FALSY_VALUES = ("0", "false", "False", "no", "No")
+TRUTHY_VALUES = ("1", "true", "yes", "on")
+FALSY_VALUES = ("0", "false", "no", "off")
+
+
+def _normalize_env(value: str) -> str:
+    """Normalize environment variable values for tolerant parsing."""
+    return value.strip().lower()
+
+
+def positive_int(value: str) -> int:
+    """Argparse type for positive integers."""
+    ivalue = int(value)
+    if ivalue <= 0:
+        raise argparse.ArgumentTypeError(f"must be positive, got {value}")
+    return ivalue
 
 
 class EnvironmentKeys:
     """Environment variable names used by the application."""
 
-    # LinkedIn configuration
-    LINKEDIN_EMAIL = "LINKEDIN_EMAIL"
-    LINKEDIN_PASSWORD = "LINKEDIN_PASSWORD"
-    LINKEDIN_COOKIE = "LINKEDIN_COOKIE"
-
-    # Chrome configuration
-    CHROMEDRIVER = "CHROMEDRIVER"
     HEADLESS = "HEADLESS"
-    USER_AGENT = "USER_AGENT"
-
-    # Server configuration
     LOG_LEVEL = "LOG_LEVEL"
-    LAZY_INIT = "LAZY_INIT"
     TRANSPORT = "TRANSPORT"
-
-
-def find_chromedriver() -> Optional[str]:
-    """Find the ChromeDriver executable in common locations."""
-    # First check environment variable
-    if path := os.getenv("CHROMEDRIVER"):
-        if os.path.exists(path):
-            return path
-
-    # Check common locations
-    for path in get_chromedriver_paths():
-        if os.path.exists(path) and (os.access(path, os.X_OK) or path.endswith(".exe")):
-            return path
-
-    return None
+    TIMEOUT = "TIMEOUT"
+    USER_AGENT = "USER_AGENT"
+    HOST = "HOST"
+    PORT = "PORT"
+    HTTP_PATH = "HTTP_PATH"
+    SLOW_MO = "SLOW_MO"
+    VIEWPORT = "VIEWPORT"
+    CHROME_PATH = "CHROME_PATH"
+    USER_DATA_DIR = "USER_DATA_DIR"
 
 
 def is_interactive_environment() -> bool:
@@ -74,81 +59,101 @@ def is_interactive_environment() -> bool:
     Detect if running in an interactive environment (TTY).
 
     Returns:
-        bool: True if both stdin and stdout are TTY devices
+        True if both stdin and stdout are TTY devices
     """
     try:
         return sys.stdin.isatty() and sys.stdout.isatty()
     except (AttributeError, OSError):
-        # Handle cases where stdin/stdout might not have isatty() or fail
-        # This can happen in some containers, test environments, or non-standard setups
         return False
-
-
-def load_from_keyring(config: AppConfig) -> AppConfig:
-    """Load configuration from system keyring."""
-    # Load LinkedIn cookie first (higher priority)
-    if cookie := get_cookie_from_keyring():
-        config.linkedin.cookie = cookie
-        logger.debug("LinkedIn cookie loaded from keyring")
-
-    # Load LinkedIn credentials if cookie not available
-    if not config.linkedin.cookie:
-        credentials = get_credentials_from_keyring()
-        if credentials["email"]:
-            config.linkedin.email = credentials["email"]
-            logger.debug("LinkedIn email loaded from keyring")
-        if credentials["password"]:
-            config.linkedin.password = credentials["password"]
-            logger.debug("LinkedIn password loaded from keyring")
-
-    return config
 
 
 def load_from_env(config: AppConfig) -> AppConfig:
     """Load configuration from environment variables."""
 
-    # LinkedIn credentials
-    if email := os.environ.get(EnvironmentKeys.LINKEDIN_EMAIL):
-        config.linkedin.email = email
-
-    if password := os.environ.get(EnvironmentKeys.LINKEDIN_PASSWORD):
-        config.linkedin.password = password
-
-    if cookie := os.environ.get(EnvironmentKeys.LINKEDIN_COOKIE):
-        config.linkedin.cookie = cookie
-
-    # ChromeDriver configuration
-    if chromedriver := os.environ.get(EnvironmentKeys.CHROMEDRIVER):
-        config.chrome.chromedriver_path = chromedriver
-
-    if user_agent := os.environ.get(EnvironmentKeys.USER_AGENT):
-        config.chrome.user_agent = user_agent
-
     # Log level
     if log_level_env := os.environ.get(EnvironmentKeys.LOG_LEVEL):
-        log_level_upper = log_level_env.upper()
+        log_level_upper = log_level_env.strip().upper()
         if log_level_upper in ("DEBUG", "INFO", "WARNING", "ERROR"):
-            config.server.log_level = log_level_upper
+            config.server.log_level = cast(
+                Literal["DEBUG", "INFO", "WARNING", "ERROR"], log_level_upper
+            )
 
     # Headless mode
-    if os.environ.get(EnvironmentKeys.HEADLESS) in FALSY_VALUES:
-        config.chrome.headless = False
-    elif os.environ.get(EnvironmentKeys.HEADLESS) in TRUTHY_VALUES:
-        config.chrome.headless = True
-
-    # Lazy initialization
-    if os.environ.get(EnvironmentKeys.LAZY_INIT) in TRUTHY_VALUES:
-        config.server.lazy_init = True
-    elif os.environ.get(EnvironmentKeys.LAZY_INIT) in FALSY_VALUES:
-        config.server.lazy_init = False
+    if headless_env := os.environ.get(EnvironmentKeys.HEADLESS):
+        headless_value = _normalize_env(headless_env)
+        if headless_value in FALSY_VALUES:
+            config.browser.headless = False
+        elif headless_value in TRUTHY_VALUES:
+            config.browser.headless = True
 
     # Transport mode
     if transport_env := os.environ.get(EnvironmentKeys.TRANSPORT):
         config.server.transport_explicitly_set = True
-        if transport_env == "stdio":
+        transport_value = _normalize_env(transport_env)
+        if transport_value == "stdio":
             config.server.transport = "stdio"
-        elif transport_env == "streamable-http":
+        elif transport_value == "streamable-http":
             config.server.transport = "streamable-http"
+        else:
+            raise ConfigurationError(
+                f"Invalid TRANSPORT: '{transport_env}'. Must be 'stdio' or 'streamable-http'."
+            )
+
+    # Persistent browser profile directory
+    if user_data_dir := os.environ.get(EnvironmentKeys.USER_DATA_DIR):
+        config.browser.user_data_dir = user_data_dir
+
+    # Timeout for page operations (validated in BrowserConfig.validate())
+    if timeout_env := os.environ.get(EnvironmentKeys.TIMEOUT):
+        try:
+            config.browser.default_timeout = int(timeout_env)
+        except ValueError:
+            raise ConfigurationError(
+                f"Invalid TIMEOUT: '{timeout_env}'. Must be an integer."
+            )
+
+    # Custom user agent
+    if user_agent_env := os.environ.get(EnvironmentKeys.USER_AGENT):
+        config.browser.user_agent = user_agent_env
+
+    # HTTP server host
+    if host_env := os.environ.get(EnvironmentKeys.HOST):
+        config.server.host = host_env
+
+    # HTTP server port (validated in AppConfig.validate())
+    if port_env := os.environ.get(EnvironmentKeys.PORT):
+        try:
+            config.server.port = int(port_env)
+        except ValueError:
+            raise ConfigurationError(f"Invalid PORT: '{port_env}'. Must be an integer.")
+
+    # HTTP server path
+    if path_env := os.environ.get(EnvironmentKeys.HTTP_PATH):
+        config.server.path = path_env
+
+    # Slow motion delay for debugging (validated in BrowserConfig.validate())
+    if slow_mo_env := os.environ.get(EnvironmentKeys.SLOW_MO):
+        try:
+            config.browser.slow_mo = int(slow_mo_env)
+        except ValueError:
+            raise ConfigurationError(
+                f"Invalid SLOW_MO: '{slow_mo_env}'. Must be an integer."
+            )
+
+    # Browser viewport (validated in BrowserConfig.validate())
+    if viewport_env := os.environ.get(EnvironmentKeys.VIEWPORT):
+        try:
+            width, height = viewport_env.lower().split("x")
+            config.browser.viewport_width = int(width)
+            config.browser.viewport_height = int(height)
+        except ValueError:
+            raise ConfigurationError(
+                f"Invalid VIEWPORT: '{viewport_env}'. Must be in format WxH (e.g., 1280x720)."
+            )
+
+    # Custom Chrome/Chromium executable path
+    if chrome_path_env := os.environ.get(EnvironmentKeys.CHROME_PATH):
+        config.browser.chrome_path = chrome_path_env
 
     return config
 
@@ -162,19 +167,13 @@ def load_from_args(config: AppConfig) -> AppConfig:
     parser.add_argument(
         "--no-headless",
         action="store_true",
-        help="Run Chrome with a visible browser window (useful for debugging)",
+        help="Run browser with a visible window (useful for login and debugging)",
     )
 
     parser.add_argument(
         "--log-level",
         choices=["DEBUG", "INFO", "WARNING", "ERROR"],
         help="Set logging level (default: WARNING)",
-    )
-
-    parser.add_argument(
-        "--no-lazy-init",
-        action="store_true",
-        help="Initialize Chrome driver and login immediately",
     )
 
     parser.add_argument(
@@ -205,48 +204,81 @@ def load_from_args(config: AppConfig) -> AppConfig:
         help="HTTP server path (default: /mcp)",
     )
 
+    # Browser configuration
     parser.add_argument(
-        "--chromedriver",
-        type=str,
-        help="Specify the path to the ChromeDriver executable",
-    )
-
-    parser.add_argument(
-        "--get-cookie",
-        action="store_true",
-        help="Login with credentials and display cookie for Docker setup",
-    )
-
-    parser.add_argument(
-        "--clear-keychain",
-        action="store_true",
-        help="Clear all stored LinkedIn credentials and cookies from system keychain",
-    )
-
-    parser.add_argument(
-        "--cookie",
-        type=str,
-        help="Specify LinkedIn cookie directly",
+        "--slow-mo",
+        type=int,
+        default=0,
+        metavar="MS",
+        help="Slow down browser actions by N milliseconds (debugging)",
     )
 
     parser.add_argument(
         "--user-agent",
         type=str,
-        help="Specify custom user agent string to prevent anti-scraping detection",
+        default=None,
+        help="Custom browser user agent",
+    )
+
+    parser.add_argument(
+        "--viewport",
+        type=str,
+        default=None,
+        metavar="WxH",
+        help="Browser viewport size (default: 1280x720)",
+    )
+
+    parser.add_argument(
+        "--timeout",
+        type=positive_int,
+        default=None,
+        metavar="MS",
+        help="Browser timeout for page operations in milliseconds (default: 5000)",
+    )
+
+    parser.add_argument(
+        "--chrome-path",
+        type=str,
+        default=None,
+        metavar="PATH",
+        help="Path to Chrome/Chromium executable (for custom browser installations)",
+    )
+
+    # Session management
+    parser.add_argument(
+        "--login",
+        action="store_true",
+        help="Login interactively via browser and save persistent profile",
+    )
+
+    parser.add_argument(
+        "--status",
+        action="store_true",
+        help="Check if current session is valid and exit",
+    )
+
+    parser.add_argument(
+        "--logout",
+        action="store_true",
+        help="Clear stored LinkedIn browser profile",
+    )
+
+    parser.add_argument(
+        "--user-data-dir",
+        type=str,
+        default=None,
+        metavar="PATH",
+        help="Path to persistent browser profile directory (default: ~/.linkedin-mcp/profile)",
     )
 
     args = parser.parse_args()
 
     # Update configuration with parsed arguments
     if args.no_headless:
-        config.chrome.headless = False
+        config.browser.headless = False
 
-    # Handle log level argument
     if args.log_level:
         config.server.log_level = args.log_level
-
-    if args.no_lazy_init:
-        config.server.lazy_init = False
 
     if args.transport:
         config.server.transport = args.transport
@@ -261,33 +293,44 @@ def load_from_args(config: AppConfig) -> AppConfig:
     if args.path:
         config.server.path = args.path
 
-    if args.chromedriver:
-        config.chrome.chromedriver_path = args.chromedriver
-
-    if args.get_cookie:
-        config.server.get_cookie = True
-    if args.clear_keychain:
-        config.server.clear_keychain = True
-    if args.cookie:
-        config.linkedin.cookie = args.cookie
+    # Browser configuration
+    if args.slow_mo:
+        config.browser.slow_mo = args.slow_mo
 
     if args.user_agent:
-        config.chrome.user_agent = args.user_agent
+        config.browser.user_agent = args.user_agent
+
+    # Viewport (validated in BrowserConfig.validate())
+    if args.viewport:
+        try:
+            width, height = args.viewport.lower().split("x")
+            config.browser.viewport_width = int(width)
+            config.browser.viewport_height = int(height)
+        except ValueError:
+            raise ConfigurationError(
+                f"Invalid --viewport: '{args.viewport}'. Must be in format WxH (e.g., 1280x720)."
+            )
+
+    if args.timeout is not None:
+        config.browser.default_timeout = args.timeout
+
+    if args.chrome_path:
+        config.browser.chrome_path = args.chrome_path
+
+    # Session management
+    if args.login:
+        config.server.login = True
+
+    if args.status:
+        config.server.status = True
+
+    if args.logout:
+        config.server.logout = True
+
+    if args.user_data_dir:
+        config.browser.user_data_dir = args.user_data_dir
 
     return config
-
-
-def detect_environment() -> Dict[str, Any]:
-    """
-    Detect environment settings without side effects.
-
-    Returns:
-        Dict containing detected environment settings
-    """
-    return {
-        "chromedriver_path": find_chromedriver(),
-        "is_interactive": is_interactive_environment(),
-    }
 
 
 def load_config() -> AppConfig:
@@ -297,39 +340,25 @@ def load_config() -> AppConfig:
     Configuration is loaded in the following priority order:
     1. Command line arguments (highest priority)
     2. Environment variables
-    3. System keyring
-    4. Auto-detection (ChromeDriver, interactive mode)
-    5. Defaults (lowest priority)
+    3. Defaults (lowest priority)
 
     Returns:
-        AppConfig: Fully configured application settings
-
-    Raises:
-        ConfigurationError: If configuration validation fails
+        Fully configured application settings
     """
     # Start with default configuration
     config = AppConfig()
 
-    # Apply environment detection
-    env_settings = detect_environment()
-
-    # Set detected values if not already configured
-    if env_settings["chromedriver_path"] and not config.chrome.chromedriver_path:
-        config.chrome.chromedriver_path = env_settings["chromedriver_path"]
-        logger.debug(
-            f"Auto-detected ChromeDriver found at: {env_settings['chromedriver_path']}"
-        )
-
-    config.is_interactive = env_settings["is_interactive"]
-    logger.debug(f"Auto-detected interactive mode: {config.is_interactive}")
-
-    # Load from keyring (lowest override priority)
-    config = load_from_keyring(config)
+    # Set interactive mode
+    config.is_interactive = is_interactive_environment()
+    logger.debug(f"Interactive mode: {config.is_interactive}")
 
     # Override with environment variables
     config = load_from_env(config)
 
     # Override with command line arguments (highest priority)
     config = load_from_args(config)
+
+    # Validate final configuration
+    config.validate()
 
     return config

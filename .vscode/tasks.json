@@ -41,16 +41,17 @@
             "problemMatcher": []
         },
         {
-            "label": "uv run main.py --debug --no-headless --no-lazy-init",
-            "detail": "Run main.py in debug mode with visible window and login immediately",
+            "label": "uv run -m linkedin_mcp_server --log-level DEBUG --no-headless",
+            "detail": "Run server in debug mode with visible browser window",
             "type": "shell",
             "command": "uv",
             "args": [
                 "run",
-                "main.py",
-                "--debug",
-                "--no-headless",
-                "--no-lazy-init"
+                "-m",
+                "linkedin_mcp_server",
+                "--log-level",
+                "DEBUG",
+                "--no-headless"
             ],
             "group": {
                 "kind": "build",
@@ -64,15 +65,15 @@
             "problemMatcher": []
         },
         {
-            "label": "uv run main.py --no-headless --no-lazy-init",
-            "detail": "Run main.py with visible window and login immediately",
+            "label": "uv run -m linkedin_mcp_server --no-headless",
+            "detail": "Run server with visible browser window",
             "type": "shell",
             "command": "uv",
             "args": [
                 "run",
-                "main.py",
-                "--no-headless",
-                "--no-lazy-init"
+                "-m",
+                "linkedin_mcp_server",
+                "--no-headless"
             ],
             "group": {
                 "kind": "build"
@@ -85,15 +86,15 @@
             "problemMatcher": []
         },
         {
-            "label": "uv run main.py --no-headless --no-lazy-init --transport streamable-http",
+            "label": "uv run -m linkedin_mcp_server --no-headless --transport streamable-http",
             "detail": "Start HTTP MCP server on localhost:8000/mcp",
             "type": "shell",
             "command": "uv",
             "args": [
                 "run",
-                "main.py",
+                "-m",
+                "linkedin_mcp_server",
                 "--no-headless",
-                "--no-lazy-init",
                 "--transport",
                 "streamable-http"
             ],
@@ -110,8 +111,30 @@
             "problemMatcher": []
         },
         {
-            "label": "uv run tail -n 20 -F ~/Library/Logs/Claude/mcp*.log",
-            "detail": "Follow Claude Desktop logs",
+            "label": "uv run -m linkedin_mcp_server --get-session",
+            "detail": "Login to LinkedIn and save session (opens visible browser)",
+            "type": "shell",
+            "command": "uv",
+            "args": [
+                "run",
+                "-m",
+                "linkedin_mcp_server",
+                "--get-session"
+            ],
+            "group": {
+                "kind": "build",
+                "isDefault": false
+            },
+            "presentation": {
+                "reveal": "always",
+                "panel": "new",
+                "focus": true
+            },
+            "problemMatcher": []
+        },
+        {
+            "label": "tail -n 20 -F ~/Library/Logs/Claude/mcp*.log",
+            "detail": "Follow Claude Desktop MCP logs",
             "type": "shell",
             "command": "tail",
             "args": [

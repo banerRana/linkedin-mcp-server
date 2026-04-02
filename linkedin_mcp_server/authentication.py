@@ -1,105 +1,86 @@
-# linkedin_mcp_server/authentication.py
 """
-Pure authentication logic for LinkedIn MCP Server.
+Authentication logic for LinkedIn MCP Server.
 
-Handles LinkedIn session cookie management with secure storage and retrieval.
-Provides layered authentication resolution from configuration, keyring, and user input.
-Implements proper error handling with context-aware messaging.
+Handles LinkedIn session management with persistent browser profile.
 """
 
 import logging
+import shutil
+from pathlib import Path
 
-from linkedin_mcp_server.config import get_config
-from linkedin_mcp_server.config.messages import ErrorMessages, InfoMessages
-from linkedin_mcp_server.config.providers import (
-    clear_cookie_from_keyring,
-    get_cookie_from_keyring,
-    save_cookie_to_keyring,
+from linkedin_mcp_server.session_state import (
+    clear_auth_state as clear_all_auth_state,
+    get_source_profile_dir,
+    portable_cookie_path,
+    profile_exists,
+    source_state_path,
+    load_source_state,
 )
 from linkedin_mcp_server.exceptions import CredentialsNotFoundError
-
-# Constants for cookie validation
-MIN_RAW_COOKIE_LENGTH = 110
-MIN_COOKIE_LENGTH = MIN_RAW_COOKIE_LENGTH + len("li_at=")
 
 logger = logging.getLogger(__name__)
 
 
-def get_authentication() -> str:
+def get_authentication_source() -> bool:
     """
-    Get LinkedIn cookie from available sources.
+    Check if authentication is available via persistent profile.
 
     Returns:
-        str: LinkedIn session cookie
+        True if profile exists
 
     Raises:
-        CredentialsNotFoundError: If no authentication is available
+        CredentialsNotFoundError: If no authentication method available
     """
-    config = get_config()
+    profile_dir = get_source_profile_dir()
+    cookies_path = portable_cookie_path(profile_dir)
+    source_state = load_source_state(profile_dir)
+    if profile_exists(profile_dir) and cookies_path.exists() and source_state:
+        logger.info("Using source profile from %s", profile_dir)
+        return True
 
-    # First, try environment variable or command line
-    if config.linkedin.cookie:
-        logger.info(InfoMessages.using_cookie_from("configuration"))
-        return config.linkedin.cookie
+    if profile_exists(profile_dir) or cookies_path.exists():
+        raise CredentialsNotFoundError(
+            "LinkedIn source session metadata is missing or incomplete.\n\n"
+            f"Expected source metadata: {source_state_path(profile_dir)}\n"
+            f"Expected portable cookies: {cookies_path}\n\n"
+            "Run with --login to create a fresh source session generation."
+        )
 
-    # Second, try keyring
-    cookie = get_cookie_from_keyring()
-    if cookie:
-        logger.info(InfoMessages.using_cookie_from("keyring"))
-        return cookie
+    raise CredentialsNotFoundError(
+        "No LinkedIn source session found.\n\n"
+        "Options:\n"
+        "  1. Run with --login to create a source browser profile (recommended)\n"
+        "  2. Run with --no-headless to login interactively\n\n"
+        "For Docker users:\n"
+        "  Create profile on host first: uv run -m linkedin_mcp_server --login\n"
+        "  Then mount into Docker: -v ~/.linkedin-mcp:/home/pwuser/.linkedin-mcp"
+    )
 
-    # No authentication available
-    raise CredentialsNotFoundError("No LinkedIn cookie found")
 
-
-def store_authentication(cookie: str) -> bool:
+def clear_profile(profile_dir: Path | None = None) -> bool:
     """
-    Store LinkedIn cookie securely.
+    Clear stored browser profile directory.
 
     Args:
-        cookie: LinkedIn session cookie to store
+        profile_dir: Path to profile directory
 
     Returns:
-        bool: True if storage was successful, False otherwise
+        True if clearing was successful
     """
-    success = save_cookie_to_keyring(cookie)
-    if success:
-        logger.info(InfoMessages.cookie_stored_securely())
-    else:
-        logger.warning(InfoMessages.keyring_storage_failed())
-    return success
+    if profile_dir is None:
+        profile_dir = get_source_profile_dir()
+
+    if profile_dir.exists():
+        try:
+            shutil.rmtree(profile_dir)
+            logger.info(f"Profile cleared from {profile_dir}")
+            return True
+        except OSError as e:
+            logger.warning(f"Could not clear profile: {e}")
+            return False
+    return True
 
 
-def clear_authentication() -> bool:
-    """
-    Clear stored authentication.
-
-    Returns:
-        bool: True if clearing was successful, False otherwise
-    """
-    success = clear_cookie_from_keyring()
-    if success:
-        logger.info("Authentication cleared from keyring")
-    else:
-        logger.warning("Could not clear authentication from keyring")
-    return success
-
-
-def ensure_authentication() -> str:
-    """
-    Ensure authentication is available with clear error messages.
-
-    Returns:
-        str: Valid LinkedIn session cookie
-
-    Raises:
-        CredentialsNotFoundError: If no authentication is available with clear instructions
-    """
-    try:
-        return get_authentication()
-    except CredentialsNotFoundError:
-        config = get_config()
-
-        raise CredentialsNotFoundError(
-            ErrorMessages.no_cookie_found(config.is_interactive)
-        )
+def clear_auth_state(profile_dir: Path | None = None) -> bool:
+    """Clear source session artifacts and all derived runtime sessions."""
+    return clear_all_auth_state(profile_dir or get_source_profile_dir())
